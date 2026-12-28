@@ -1,4 +1,4 @@
-import ctypes, subprocess, threading, time, sys
+import os, subprocess, threading, time, sys
 import numpy as np
 import torch
 from transformers import AutoProcessor, AutoModelForMultimodalLM
@@ -9,8 +9,14 @@ from fastapi import FastAPI, UploadFile, HTTPException
 
 print("正在加载千问…", flush=True)
 p = AutoProcessor.from_pretrained("model", local_files_only=True)
-m = AutoModelForMultimodalLM.from_pretrained("model", dtype=torch.bfloat16,
-    local_files_only=True).to("cuda").eval()
+device = os.getenv("DICTATE_DEVICE") or ("cuda" if torch.cuda.is_available() else
+          "mps" if torch.backends.mps.is_available() else "cpu")
+dtype = torch.float32
+if device == "cuda":
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+print("推理设备:", device, flush=True)
+m = AutoModelForMultimodalLM.from_pretrained("model", dtype=dtype,
+    local_files_only=True).to(device).eval()
 lock = threading.Lock()
 
 @torch.inference_mode()
@@ -51,14 +57,17 @@ def listen():
     root.withdraw()
     hud = Overlay(root)
     pool = ThreadPoolExecutor(max_workers=1)
-    u = ctypes.windll.user32
-    down = lambda: u.GetAsyncKeyState(0x77) & 0x8000
+    from desktop import controls
+    keys = controls(root)
+    def down():
+        root.update()
+        return keys.down()
     print("按住 F8 说话，松开输入。关闭窗口退出。", flush=True)
     while True:
         time.sleep(.02)
         if not down():
             continue
-        target = u.GetForegroundWindow()
+        target = keys.target()
         try:
             chunks = []
             print("录音中",flush=True)
@@ -78,9 +87,8 @@ def listen():
                 root.clipboard_clear()
                 root.clipboard_append(result)
                 root.update()
-                if target == u.GetForegroundWindow() and target != ctypes.windll.kernel32.GetConsoleWindow():
-                    for k,flag in [(17,0),(86,0),(86,2),(17,2)]:
-                        u.keybd_event(k,0,flag,0)
+                if target and target == keys.target():
+                    keys.paste()
                 print("已复制",flush=True)
             else:
                 print("未识别到语音")
@@ -96,6 +104,31 @@ def listen():
             time.sleep(.05)
 
 if __name__ == "__main__":
+    if "--smoke" in sys.argv:
+        from desktop import controls
+        from overlay import Overlay, tk
+        root = tk.Tk()
+        root.withdraw()
+        keys = controls(root)
+        keys.down()
+        keys.target()
+        hud = Overlay(root)
+        hud.show("录音中")
+        assert hud.window.winfo_viewable()
+        hud.hide()
+        assert not hud.window.winfo_viewable()
+        root.clipboard_clear()
+        root.clipboard_append("测试 Qwen")
+        root.update()
+        assert root.clipboard_get() == "测试 Qwen"
+        print("Desktop OK", flush=True)
+        import soundfile
+        samples, rate = soundfile.read("sample.wav", dtype="float32")
+        assert rate == 16000
+        transcript = recognize(samples)
+        print(transcript, flush=True)
+        assert "交易" in transcript
+        sys.exit()
     print(sd.query_devices(kind="input")["name"], flush=True)
     threading.Thread(target=uvicorn.run,args=(app,),kwargs=dict(host="127.0.0.1",port=18763),daemon=True).start()
     listen()
