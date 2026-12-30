@@ -1,26 +1,41 @@
 import os, subprocess, threading, time, sys
 import numpy as np
-import torch
-from transformers import AutoProcessor, AutoModelForMultimodalLM
 import sounddevice as sd
 from cleanup import clean
 import uvicorn
 from fastapi import FastAPI, UploadFile, HTTPException
 
-print("正在加载千问…", flush=True)
-p = AutoProcessor.from_pretrained("model", local_files_only=True)
-device = os.getenv("DICTATE_DEVICE") or ("cuda" if torch.cuda.is_available() else
-          "mps" if torch.backends.mps.is_available() else "cpu")
-dtype = torch.float32
-if device == "cuda":
-    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-print("推理设备:", device, flush=True)
-m = AutoModelForMultimodalLM.from_pretrained("model", dtype=dtype,
-    local_files_only=True).to(device).eval()
+engine = os.getenv("DICTATE_ENGINE", "tiny")
+if engine == "tiny":
+    from tiny_engine import TinyASR
+    model_id = "tinyasr-zh"
+    print("TinyASR 中文 · CPU", flush=True)
+    tiny = TinyASR()
+elif engine == "qwen":
+    import torch
+    from transformers import AutoProcessor, AutoModelForMultimodalLM
+    model_id = "qwen3-asr-1.7b"
+    p = AutoProcessor.from_pretrained("model", local_files_only=True)
+    device = os.getenv("DICTATE_DEVICE") or ("cuda" if torch.cuda.is_available() else
+              "mps" if torch.backends.mps.is_available() else "cpu")
+    dtype = torch.float32
+    if device == "cuda":
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    print("Qwen ·", device, flush=True)
+    m = AutoModelForMultimodalLM.from_pretrained("model", dtype=dtype,
+        local_files_only=True).to(device).eval()
+else:
+    raise ValueError("DICTATE_ENGINE must be tiny or qwen")
 lock = threading.Lock()
 
-@torch.inference_mode()
 def recognize(x):
+    if engine == "tiny":
+        peak = np.max(np.abs(x), initial=0)
+        if len(x) < 3200 or peak < .0003:
+            return ""
+        with lock:
+            words = tiny.words(x * min(24., .85 / peak))
+        return clean("".join(("" if w.get("join") else " ") + w["text"] for w in words).strip())
     peaks = np.abs(x[:len(x)//320*320]).reshape(-1,320).max(axis=1)
     active = np.flatnonzero(peaks > max(.0003, peaks.max(initial=0)*.02))
     cuts = [160*(i+j) for i,j in zip(active,active[1:]) if j-i>=36]
@@ -30,7 +45,7 @@ def decode(x):
     if len(x)<3200 or np.max(np.abs(x)) < .0003:
         return ""
     x = x * min(24., .85 / np.max(np.abs(x)))
-    with lock:
+    with lock, torch.inference_mode():
         a = p.apply_transcription_request(audio=x).to(m.device, m.dtype)
         y = m.generate(**a, max_new_tokens=512)[:,a.input_ids.shape[1]:]
         return p.decode(y, return_format="transcription_only")[0].strip()
@@ -38,7 +53,7 @@ def decode(x):
 app = FastAPI()
 @app.get("/v1/models")
 def models():
-    return {"object":"list","data":[{"id":"qwen3-asr-1.7b","object":"model"}]}
+    return {"object":"list","data":[{"id":model_id,"object":"model"}]}
 
 @app.post("/v1/audio/transcriptions")
 def transcribe(file: UploadFile):
